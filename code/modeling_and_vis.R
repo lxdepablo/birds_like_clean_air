@@ -10,6 +10,8 @@ library(tidyverse)
 library(mgcv)
 library(ggrepel)
 library(sf)
+library(fixest)
+library(splines)
 
 # read in clean data ----
 # bird richness
@@ -33,7 +35,7 @@ max_pm10 <- pm10 %>%
   summarize(max_val = max(value))
 
 # fit GAMs ----
-# fit GAM with doy fixed effect
+# fit GAM with random effect
 gam_model <- gam(
   richness ~ s(time_since_haboob) + s(meta.vsn, bs = "re"),
   data = birds_3h_haboob,
@@ -41,6 +43,21 @@ gam_model <- gam(
   method = "REML"
 )
 summary(gam_model)
+
+# fit GAM with node fixed effect
+gam_model_fe <- gam(
+  richness ~ s(time_since_haboob) + meta.vsn,
+  data = birds_3h_haboob,
+  family = nb(link = "log"),
+  method = "REML"
+)
+summary(gam_model_fe)
+# and with clustered standard errors for comparison
+fe_model_fixest <- fenegbin(
+  richness ~ ns(time_since_haboob, df = 4) | meta.vsn,
+  data = birds_3h_haboob
+)
+summary(fe_model_fixest)
 
 # fit GAM without fixed effect
 gam_model_global <- gam(
@@ -82,13 +99,78 @@ ggplot(data = filter(birds_haboob, meta.vsn == "W08E"), aes(x = time_since_haboo
 #     upper = fit + 1.96 * global_preds$se.fit
 #   )
 
+# plot_df <- birds_3h_haboob %>%
+#   filter(!is.na(time_since_haboob)) %>%
+#   left_join(haboob_time %>% dplyr::select(meta.vsn, haboob_peak), by = "meta.vsn") %>%
+#   mutate(year = factor(year(date)),
+#          days_since_haboob = as.numeric(difftime(date, haboob_peak, units = "days")))
+# 
+# pred <- predict(gam_model, newdata = plot_df, se.fit = TRUE) # link scale
+# 
+# plot_df <- plot_df %>%
+#   mutate(fit = exp(pred$fit),
+#          lower = exp(pred$fit - 1.96 * pred$se.fit),
+#          upper = exp(pred$fit + 1.96 * pred$se.fit))
+# 
+# pred_fe <- predict(gam_model_fe, newdata = plot_df, se.fit = TRUE) # link scale
+# 
+# plot_df <- plot_df %>%
+#   mutate(fit_fe = exp(pred_fe$fit),
+#          lower_fe = exp(pred_fe$fit - 1.96 * pred_fe$se.fit),
+#          upper_fe = exp(pred_fe$fit + 1.96 * pred_fe$se.fit))
+# 
+# ggplot(plot_df, aes(x = date)) +
+#   geom_point(aes(y = richness), size = 1.5, alpha = 0.2) +
+#   geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.2, colour = NA) +
+#   geom_smooth(aes(y = richness), col = "red", linetype = "dashed", se = FALSE) +
+#   geom_line(aes(y = fit), linewidth = 1.5, alpha = 0.7, col = "blue") +
+#   geom_vline(data = distinct(plot_df, meta.vsn, haboob_peak),
+#              aes(xintercept = haboob_peak),
+#              linetype = "dashed", colour = "red") +
+#   facet_wrap(~ meta.vsn) +
+#   scale_x_datetime(date_labels = "%b %d") +
+#   labs(x = "Date", y = "Bird species richness") +
+#   theme_minimal(base_size = 20)
+# 
+# # fixed effect model predictions
+# ggplot(plot_df, aes(x = date)) +
+#   geom_point(aes(y = richness), size = 1.5, alpha = 0.2) +
+#   geom_ribbon(aes(ymin = lower_fe, ymax = upper_fe), alpha = 0.2, colour = NA) +
+#   geom_smooth(aes(y = richness), col = "red", linetype = "dashed", se = FALSE) +
+#   geom_line(aes(y = fit_fe), linewidth = 1.5, alpha = 0.7, col = "darkgreen") +
+#   geom_vline(data = distinct(plot_df, meta.vsn, haboob_peak),
+#              aes(xintercept = haboob_peak),
+#              linetype = "dashed", colour = "red") +
+#   facet_wrap(~ meta.vsn) +
+#   scale_x_datetime(date_labels = "%b %d") +
+#   labs(x = "Date", y = "Bird species richness") +
+#   theme_minimal(base_size = 20)
+# 
+# # get min and max mean predicted richness across nodes for each 3 hour bin
+# mean_richness <- plot_df %>%
+#   mutate(fit = as.numeric(fit)) %>%
+#   group_by(date) %>%
+#   summarize(mean_fit = mean(fit, na.rm = TRUE),
+#             n_nodes = n(), .groups = "drop")
+# 
+# richness_summary <- mean_richness %>%
+#   summarize(
+#     min_richness = min(mean_fit),
+#     min_time     = date[which.min(mean_fit)],
+#     max_richness = max(mean_fit),
+#     max_time     = date[which.max(mean_fit)],
+#     increase     = max_richness - min_richness,
+#     pct_change   = (min_richness / max_richness - 1) * 100
+#   )
+# richness_summary
+
 plot_df <- birds_3h_haboob %>%
   filter(!is.na(time_since_haboob)) %>%
   left_join(haboob_time %>% dplyr::select(meta.vsn, haboob_peak), by = "meta.vsn") %>%
   mutate(year = factor(year(date)),
          days_since_haboob = as.numeric(difftime(date, haboob_peak, units = "days")))
 
-pred <- predict(gam_model, newdata = plot_df, se.fit = TRUE) # link scale
+pred <- predict(gam_model_fe, newdata = plot_df, se.fit = TRUE) # link scale
 
 plot_df <- plot_df %>%
   mutate(fit = exp(pred$fit),
@@ -108,21 +190,29 @@ ggplot(plot_df, aes(x = date)) +
   labs(x = "Date", y = "Bird species richness") +
   theme_minimal(base_size = 20)
 
+# predict every node at every 3 hour bin so each bin's mean uses the same nodes
+pred_grid <- expand_grid(meta.vsn = unique(plot_df$meta.vsn),
+                         date = unique(plot_df$date)) %>%
+  left_join(distinct(plot_df, meta.vsn, haboob_peak), by = "meta.vsn") %>%
+  mutate(time_since_haboob = as.numeric(difftime(date, haboob_peak, units = "days"))) %>% # same units as model
+  filter(between(time_since_haboob, min(plot_df$time_since_haboob), max(plot_df$time_since_haboob)))
+
+pred_grid$fit <- as.numeric(exp(predict(gam_model_fe, newdata = pred_grid)))
+
 # get min and max mean predicted richness across nodes for each 3 hour bin
-mean_richness <- plot_df %>%
-  mutate(fit = as.numeric(fit)) %>%
+mean_richness <- pred_grid %>%
   group_by(date) %>%
-  summarize(mean_fit = mean(fit, na.rm = TRUE),
-            n_nodes = n(), .groups = "drop")
+  summarize(mean_fit = mean(fit), n_nodes = n(), .groups = "drop") %>%
+  filter(n_nodes == max(n_nodes))
 
 richness_summary <- mean_richness %>%
   summarize(
     min_richness = min(mean_fit),
     min_time     = date[which.min(mean_fit)],
-    max_richness = max(mean_fit),
-    max_time     = date[which.max(mean_fit)],
+    max_richness = max(mean_fit[date > min_time]),  # max after the minimum
+    max_time     = date[date > min_time][which.max(mean_fit[date > min_time])],
     increase     = max_richness - min_richness,
-    pct_change   = (min_richness / max_richness - 1) * 100
+    pct_increase = (max_richness / min_richness - 1) * 100
   )
 richness_summary
 
